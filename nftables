@@ -1,0 +1,79 @@
+#!/usr/sbin/nft -f
+
+flush ruleset                                          # Vide toutes les règles existantes avant de charger les nouvelles
+
+define WAN = "enp0s3"                                  # Interface réseau externe (Internet)
+define LAN = "enp0s8"                                  # Interface réseau interne (réseau local)
+define DMZ = "enp0s9"                                  # Interface réseau de la zone démilitarisée (serveurs publics)
+
+table inet filter {
+        chain input {
+                type filter hook input priority filter; policy drop;   # Filtre le trafic destiné au pare-feu lui-même, bloque tout par défaut
+
+                iif "lo" accept                                        # Autorise tout le trafic sur l'interface loopback (localhost)
+                ct state established,related accept                    # Autorise les connexions déjà établies ou liées à une connexion existante
+                ct state invalid drop                                  # Rejette les paquets dans un état de connexion invalide
+
+                iifname $WAN ip saddr @blocked_IPs drop                # Bloque les paquets venant du WAN dont l'IP source est dans l'ensemble blocked_IPs
+
+                iifname $LAN ip saddr { 192.168.1.10, 192.168.1.20 } tcp dport 22 ct state new limit rate 1/minute accept
+                                                                        # Autorise les nouvelles connexions SSH depuis ces deux IP du LAN, limitées à 1 par minute (anti brute-force)
+                iifname $WAN tcp dport 22 ct state new log prefix "SSH-WAN: " reject with tcp reset
+                                                                        # Journalise puis rejette (avec reset TCP) toute tentative SSH provenant du WAN
+                icmp type echo-request accept                          # Autorise les requêtes ping (echo-request) entrantes
+        }
+        chain forward {
+                type filter hook forward priority filter; policy drop; # Filtre le trafic traversant le pare-feu (entre interfaces), bloque tout par défaut
+
+                ct state established, related accept                  # Autorise les connexions déjà établies ou liées
+                ct state invalid drop                                  # Rejette les paquets dans un état invalide
+
+                iifname $WAN oifname $DMZ tcp dport 80 accept           # Autorise le trafic HTTP entrant du WAN vers la DMZ
+                iifname $WAN oifname $DMZ tcp dport 22 accept           # Autorise le trafic SSH entrant du WAN vers la DMZ
+
+                ip saddr { 192.168.1.50-192.168.1.60, 192.168.1.100, 192.168.1.200 } oifname { $WAN, $DMZ } drop
+                                                                        # Bloque ces IP/plage source spécifiques lorsqu'elles tentent de sortir vers le WAN ou la DMZ
+
+                iifname $LAN oifname $WAN ip daddr 208.67.222.123 udp dport 53 accept
+                                                                        # Autorise les requêtes DNS (UDP/53) du LAN vers ce serveur DNS spécifique sur le WAN
+
+                iifname $LAN oifname $WAN tcp dport 443 accept          # Autorise le trafic HTTPS sortant du LAN vers le WAN
+
+                iifname $LAN oifname $DMZ icmp type echo-request accept # Autorise le ping du LAN vers la DMZ
+
+                iifname $LAN oifname $WAN icmp type echo-request accept # Autorise le ping du LAN vers le WAN
+
+                iifname $LAN oifname $DMZ ip daddr 172.16.0.10 tcp dport 80 accept
+                                                                        # Autorise le LAN à accéder en HTTP au serveur 172.16.0.10 dans la DMZ
+
+                iifname $LAN oifname $WAN tcp dport 80 reject           # Rejette explicitement le trafic HTTP sortant du LAN vers le WAN
+        }
+        chain output {
+                type filter hook output priority filter; policy drop;  # Filtre le trafic généré par le pare-feu lui-même, bloque tout par défaut
+
+                ct state established, related accept                  # Autorise les connexions déjà établies ou liées
+        }
+        set blocked_IPs {
+                type ipv4_addr                                         # Ensemble contenant des adresses IPv4
+                flags interval                                         # Permet de définir des plages/CIDR dans l'ensemble
+                elements = {
+                        10.0.0.0/8,                                    # Plage d'adresses privées
+                        172.16.0.0/12,                                 # Plage d'adresses privées
+                        127.0.0.0/8,                                   # Plage loopback
+                        169.254.0.0/16                                 # Plage link-local (APIPA)
+                }
+        }
+}
+table inet nat {
+        chain prerouting {
+                type nat hook prerouting priority dstnat;              # Modifie les paquets entrants avant le routage (DNAT)
+
+                iifname $WAN tcp dport 80 dnat ip to 172.16.0.10:80     # Redirige le trafic HTTP entrant du WAN vers le serveur web de la DMZ
+                iifname $WAN tcp dport 61337 dnat ip to 172.16.0.10:22  # Redirige le port 61337 du WAN vers le port SSH (22) du serveur DMZ
+        }
+        chain postrouting {
+                type nat hook postrouting priority srcnat;              # Modifie les paquets sortants après le routage (SNAT)
+
+                oifname $WAN ip saddr 192.168.1.0/24 masquerade         # Effectue du masquerading (NAT) pour le réseau LAN sortant vers le WAN
+        }
+}
